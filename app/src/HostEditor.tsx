@@ -17,6 +17,51 @@ interface Props {
  *  moves the port with it unless the user has typed their own. */
 const DEFAULT_PORT = { ssh: 22, vnc: 5900 } as const;
 
+/**
+ * A port box that can be EMPTY while you type. The old field turned an empty
+ * box straight back into 22 (or 0), so the default could not be deleted to
+ * type 9154 in its place. Empty is reported as 0 (= "the usual port"), a
+ * typed zero as -1 (invalid), and the save checks the range.
+ */
+function portOf(text: string): number {
+  if (text === "") return 0;
+  const n = Number(text);
+  return n === 0 ? -1 : n;
+}
+
+function PortInput({
+  value,
+  onChange,
+  className,
+  title,
+}: {
+  value: number;
+  onChange: (port: number) => void;
+  className?: string;
+  title?: string;
+}) {
+  const [text, setText] = useState(value > 0 ? String(value) : "");
+  // Follow changes made elsewhere (switching SSH ↔ VNC moves the default),
+  // but leave what the user is typing alone.
+  useEffect(() => {
+    setText((t) => (portOf(t) === value ? t : value > 0 ? String(value) : ""));
+  }, [value]);
+  return (
+    <input
+      type="text"
+      inputMode="numeric"
+      className={className}
+      title={title}
+      value={text}
+      onChange={(e) => {
+        const t = e.target.value.replace(/\D/g, "").slice(0, 5);
+        setText(t);
+        onChange(portOf(t));
+      }}
+    />
+  );
+}
+
 export function HostEditor({ host, isNew, folders, hosts, onSaved, onCancel }: Props) {
   const [draft, setDraft] = useState<Host>(host);
   const [secret, setSecret] = useState("");
@@ -33,11 +78,14 @@ export function HostEditor({ host, isNew, folders, hosts, onSaved, onCancel }: P
     api.hostHasSecret(host.id).then(setStored).catch(() => {});
   }, [host.id, isNew]);
 
+  /** An empty port box means the usual port for SSH or VNC — what is saved. */
+  const effectivePort = draft.port === 0 ? DEFAULT_PORT[draft.connectionType] : draft.port;
+
   /** Mirrors save_host: a secret is never carried to a different server. */
   const retargeted =
     !isNew &&
     (draft.hostname.trim() !== host.hostname ||
-      draft.port !== host.port ||
+      effectivePort !== host.port ||
       draft.username !== host.username ||
       draft.connectionType !== host.connectionType ||
       draft.jumpHostID !== host.jumpHostID);
@@ -117,6 +165,7 @@ export function HostEditor({ host, isNew, folders, hosts, onSaved, onCancel }: P
     const hostname = draft.hostname.trim();
     if (!hostname) return setError("A hostname or IP address is required.");
     if (!isVnc && !draft.username.trim()) return setError("A username is required for SSH.");
+    if (draft.port < 0 || draft.port > 65535) return setError("The port must be between 1 and 65535.");
     if (kind === "privateKey" && !(draft.authMethod as { privateKey: { path: string } }).privateKey.path) {
       return setError("Choose a private key file, or switch to password or agent.");
     }
@@ -133,7 +182,9 @@ export function HostEditor({ host, isNew, folders, hosts, onSaved, onCancel }: P
     try {
       // null = leave any stored secret alone; "" = delete it.
       const payload = secret ? secret : clearSecret ? "" : null;
-      const saved = await api.saveHost({ ...draft, name, hostname }, payload);
+      // A port box left empty means the usual one for SSH or VNC.
+      const port = effectivePort;
+      const saved = await api.saveHost({ ...draft, name, hostname, port }, payload);
       onSaved(saved);
     } catch (e) {
       setError(String(e));
@@ -189,13 +240,7 @@ export function HostEditor({ host, isNew, folders, hosts, onSaved, onCancel }: P
           </label>
           <label className="field narrow">
             <span>Port</span>
-            <input
-              type="number"
-              min={1}
-              max={65535}
-              value={draft.port}
-              onChange={(e) => set("port", Number(e.target.value) || DEFAULT_PORT[draft.connectionType])}
-            />
+            <PortInput value={draft.port} onChange={(p) => set("port", p)} />
           </label>
         </div>
 
@@ -340,12 +385,11 @@ export function HostEditor({ host, isNew, folders, hosts, onSaved, onCancel }: P
                   <option value="remote">Remote (-R)</option>
                   <option value="dynamic">SOCKS (-D)</option>
                 </select>
-                <input
-                  type="number"
+                <PortInput
                   className="port"
                   value={t.listenPort}
                   title="Listen port"
-                  onChange={(e) => setTunnel(i, { listenPort: Number(e.target.value) || 0 })}
+                  onChange={(p) => setTunnel(i, { listenPort: p })}
                 />
                 {t.kind !== "dynamic" && (
                   <>
@@ -356,12 +400,11 @@ export function HostEditor({ host, isNew, folders, hosts, onSaved, onCancel }: P
                       title="Destination host, as seen from the other end"
                       onChange={(e) => setTunnel(i, { destHost: e.target.value })}
                     />
-                    <input
-                      type="number"
+                    <PortInput
                       className="port"
                       value={t.destPort}
                       title="Destination port"
-                      onChange={(e) => setTunnel(i, { destPort: Number(e.target.value) || 0 })}
+                      onChange={(p) => setTunnel(i, { destPort: p })}
                     />
                   </>
                 )}

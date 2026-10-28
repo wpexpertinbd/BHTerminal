@@ -1,7 +1,7 @@
 // Run with: node --test app/src/hostKey.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { findHostKeyChange, findKeyPermissionProblem, isProgramPathTitle } from "./hostKey.ts";
+import { findEarlyHangup, findHostKeyChange, findKeyPermissionProblem, isProgramPathTitle } from "./hostKey.ts";
 
 // What OpenSSH prints when a saved server was reinstalled (address made up).
 const WARNING = [
@@ -93,4 +93,16 @@ test("a program path is not a useful tab title; a shell's title is", () => {
   assert.ok(!isProgramPathTitle("root@web: ~"));
   assert.ok(!isProgramPathTitle("root@web: /var/www"));
   assert.ok(!isProgramPathTitle("Contabo"));
+});
+
+test("a server that hangs up before SSH starts is recognised", () => {
+  // As ssh printed it for a real server (2026-10-28, address made up).
+  const reset = "kex_exchange_identification: read: Connection reset by peer\r\nConnection reset by 203.0.113.9 port 9154\r\n";
+  assert.equal(findEarlyHangup(reset, 255), true);
+  assert.equal(findEarlyHangup("kex_exchange_identification: Connection closed by remote host\r\n", 255), true);
+  assert.equal(findEarlyHangup(reset, 0), false, "ssh exits 255 when it fails");
+  assert.equal(findEarlyHangup("ssh: connect to host x port 22: Connection refused\r\n", 255), false);
+  const nested =
+    "Welcome to Ubuntu\r\nroot@web:~# ssh other\r\n" + reset + "root@web:~# exit 255\r\nlogout\r\n";
+  assert.equal(findEarlyHangup(nested, 255), false, "a nested ssh inside a logged-in session");
 });

@@ -50,6 +50,8 @@ interface Pane {
   hostKey?: HostKeyChange | null;
   /** ssh ignored the host's key file because other accounts can read it. */
   keyPerms?: KeyPermissionProblem | null;
+  /** The server hung up before SSH started (it is refusing this client). */
+  earlyHangup?: boolean;
 }
 
 /** A tab holds one or more panes. Splitting a tab adds a pane to it rather
@@ -1080,12 +1082,13 @@ export default function App() {
                       focused={t.key === activeTabKey && p.key === t.focused}
                       onReady={(id) => paneIds.set(p.key, id)}
                       onInput={sendInput}
-                      onExit={(key, code, hostKey, keyPerms) =>
+                      onExit={(key, code, hostKey, keyPerms, earlyHangup) =>
                         patchPane(key, (q) => ({
                           ...q,
                           exited: true,
                           hostKey,
                           keyPerms,
+                          earlyHangup,
                           title: `${q.title} — exited${code !== null ? ` (${code})` : ""}`,
                         }))
                       }
@@ -1194,7 +1197,22 @@ export default function App() {
           </div>
         )}
 
-        {active?.exited && !active.hostKey && !active.keyPerms && (
+        {active?.exited && !active.hostKey && !active.keyPerms && active.earlyHangup && (
+          <div className="banner hostkey-banner">
+            <div className="hostkey-text">
+              <strong>The server hung up before the login could start.</strong> It accepted the connection and
+              then closed it, so this is the server refusing this computer, not a BHTerminal problem. Most often
+              it is temporarily blocking your IP after failed logins (OpenSSH penalties, fail2ban); an access rule
+              or sshd not running properly on this port does the same. Try again in a few minutes or from another
+              network — the server's log says which: <code>journalctl -u sshd -n 50</code>
+            </div>
+            <button className="primary" onClick={() => restartPane(active.key)}>
+              Reconnect
+            </button>
+          </div>
+        )}
+
+        {active?.exited && !active.hostKey && !active.keyPerms && !active.earlyHangup && (
           <div className="banner">
             Disconnected. Close the tab, or double-click the host to reconnect.
           </div>

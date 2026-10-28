@@ -71,3 +71,25 @@ export function isProgramPathTitle(title: string): boolean {
   // a working directory that happens to end in ".exe" keeps its title.
   return /^[A-Za-z]:[\\/](?:.*[\\/])?(ssh|cmd|powershell|pwsh|conhost|wsl|bash)\.exe$/i.test(t);
 }
+
+/**
+ * The server accepted the connection and hung up before SSH even started
+ * (`kex_exchange_identification: … Connection reset by peer` / `… closed by
+ * remote host`). It is the server refusing THIS client — usually a temporary
+ * per-address block after failed logins, an access rule, or a broken sshd —
+ * and every SSH client shows the same, so the tab says so in plain words.
+ */
+export function findEarlyHangup(output: string, exitCode: number | null): boolean {
+  if (exitCode !== 255) return false;
+  const lines = plain(output).split("\n").map((l) => l.trim()).filter(Boolean);
+  // ssh prints this and nothing else before giving up. A logged-in session
+  // that later shows the same words (a nested ssh inside it) has a whole
+  // session of output before them, and must not be blamed on this server.
+  if (lines.length === 0 || lines.length > 4) return false;
+  const kex = lines.findIndex((l) =>
+    /^kex_exchange_identification: (read: Connection reset by peer|Connection closed by remote host)$/.test(l)
+  );
+  if (kex < 0) return false;
+  // Whatever follows it is ssh's own closing line ("Connection reset by … port …").
+  return lines.slice(kex + 1).every((l) => /^Connection (reset|closed) by \S+ port \d+$/.test(l));
+}

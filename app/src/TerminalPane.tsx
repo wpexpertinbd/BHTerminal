@@ -5,7 +5,13 @@ import { api, Channel, decodeChunk, type PtyEvent } from "./api";
 import { TERMINAL_THEMES, type TerminalFont } from "./theme";
 import { ContextMenu, type MenuAction } from "./ContextMenu";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { findHostKeyChange, findKeyPermissionProblem, type HostKeyChange, type KeyPermissionProblem } from "./hostKey";
+import {
+  findEarlyHangup,
+  findHostKeyChange,
+  findKeyPermissionProblem,
+  type HostKeyChange,
+  type KeyPermissionProblem,
+} from "./hostKey";
 import "@xterm/xterm/css/xterm.css";
 
 interface Props {
@@ -30,12 +36,14 @@ interface Props {
    *  the tab, and only the tab knows that. */
   onInput: (paneKey: string, data: string) => void;
   /** `hostKey`: ssh refused because the server's key changed. `keyPerms`:
-   *  ssh ignored the saved key file because others can read it. */
+   *  ssh ignored the saved key file because others can read it.
+   *  `earlyHangup`: the server hung up before SSH started. */
   onExit: (
     paneKey: string,
     code: number | null,
     hostKey: HostKeyChange | null,
-    keyPerms: KeyPermissionProblem | null
+    keyPerms: KeyPermissionProblem | null,
+    earlyHangup: boolean
   ) => void;
   onTitle: (paneKey: string, title: string) => void;
 }
@@ -106,7 +114,8 @@ export function TerminalPane({
           paneKey,
           msg.code,
           hostId ? findHostKeyChange(opening, msg.code) : null,
-          hostId ? findKeyPermissionProblem(opening, msg.code) : null
+          hostId ? findKeyPermissionProblem(opening, msg.code) : null,
+          hostId ? findEarlyHangup(opening, msg.code) : false
         );
       }
     };
