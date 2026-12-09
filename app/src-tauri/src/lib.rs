@@ -380,7 +380,7 @@ fn save_store(store: &SessionStore) -> Result<(), String> {
 /// Rewrites a key path inside the user's own home as `~/…`.
 ///
 /// ⚠️ This is what makes a host list portable. A Mac records
-/// `/Users/benjamin/.ssh/id_ed25519`; carried to Windows that path does not
+/// `/Users/<name>/.ssh/id_ed25519`; carried to Windows that path does not
 /// exist and the connection quietly falls back to asking for a password.
 /// `~/.ssh/id_ed25519` resolves on BOTH (ssh.rs expands `~` from HOME or
 /// USERPROFILE), so the same entry works on either machine. Backslashes are

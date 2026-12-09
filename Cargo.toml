@@ -6,7 +6,7 @@ members = ["crates/bhterm-core", "app/src-tauri"]
 version = "2.0.17"
 edition = "2021"
 license = "MIT"
-authors = ["BiswasHost <benjamin.biswas@gmail.com>"]
+authors = ["BiswasHost"]
 repository = "https://github.com/wpexpertinbd/BHTerminal"
 
 [workspace.dependencies]
