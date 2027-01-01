@@ -16,6 +16,18 @@ export interface UpdateState {
   upToDate: boolean;
 }
 
+/** The download that follows a found update. Kept apart from the check, so a
+ *  check running meanwhile cannot wipe its result. */
+interface InstallState {
+  /** The release it is about: a later check can find a newer one meanwhile. */
+  version: string | null;
+  installing: boolean;
+  /** What to do next, or why it failed. */
+  installNote: string | null;
+}
+
+const NO_INSTALL: InstallState = { version: null, installing: false, installNote: null };
+
 export function useUpdateCheck(currentVersionSink?: (v: string) => void) {
   const [state, setState] = useState<UpdateState>({
     available: null,
@@ -23,6 +35,19 @@ export function useUpdateCheck(currentVersionSink?: (v: string) => void) {
     checking: false,
     upToDate: false,
   });
+
+  const [installState, setInstall] = useState<InstallState>(NO_INSTALL);
+
+  const install = useCallback(async (version: string) => {
+    setInstall({ version, installing: true, installNote: null });
+    let installNote: string;
+    try {
+      installNote = await api.updateInstall();
+    } catch (e) {
+      installNote = String(e instanceof Error ? e.message : e);
+    }
+    setInstall({ version, installing: false, installNote });
+  }, []);
 
   const check = useCallback(
     async (manual: boolean) => {
@@ -70,6 +95,9 @@ export function useUpdateCheck(currentVersionSink?: (v: string) => void) {
 
   return {
     ...state,
+    installing: installState.installing,
+    installNote: installState.version === state.available?.version ? installState.installNote : null,
+    install,
     checkNow: () => check(true),
     dismiss: () => setState((s) => ({ ...s, available: null })),
   };

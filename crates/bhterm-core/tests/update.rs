@@ -48,81 +48,134 @@ fn only_githubs_own_hosts_over_https() {
     assert!(update::is_trusted_download("https://github.com:443/a"));
 }
 
+const V: &str = "2.1.0";
+
+/// What CI attaches to a release, each with its signature file.
+const SHIPPED: [&str; 9] = [
+    "BHTerminal-2.1.0-1.aarch64.rpm",
+    "BHTerminal-2.1.0-1.x86_64.rpm",
+    "BHTerminal-2.1.0-universal.pkg",
+    "BHTerminal_2.1.0_aarch64.dmg",
+    "BHTerminal_2.1.0_amd64.deb",
+    "BHTerminal_2.1.0_arm64-setup.exe",
+    "BHTerminal_2.1.0_arm64.deb",
+    "BHTerminal_2.1.0_x64-setup.exe",
+    "BHTerminal_2.1.0_x64.dmg",
+];
+
+fn signed(tag: &str, names: &[&str]) -> Release {
+    let with: Vec<String> = names.iter().flat_map(|n| [n.to_string(), format!("{n}.sig")]).collect();
+    release(tag, &with.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn pick(r: &Release, os: &str, arch: &str, rpm: bool) -> Option<String> {
+    update::pick_installer(r, V, os, arch, rpm).map(|i| i.name)
+}
+
 #[test]
 fn picks_this_machines_installer() {
-    let names = [
-        "BHTerminal-2.1.0-1.aarch64.rpm",
-        "BHTerminal-2.1.0-1.x86_64.rpm",
-        "BHTerminal_2.1.0_aarch64.dmg",
-        "BHTerminal_2.1.0_amd64.deb",
-        "BHTerminal_2.1.0_arm64-setup.exe",
-        "BHTerminal_2.1.0_arm64.deb",
-        "BHTerminal_2.1.0_x64-setup.exe",
-        "BHTerminal_2.1.0_x64.dmg",
-    ];
-    let assets: Vec<Asset> = names.iter().map(|n| asset(n)).collect();
-    let pick = |os, arch| update::pick_asset(&assets, os, arch).map(|a| a.name.clone()).unwrap();
+    let r = signed("v2.1.0", &SHIPPED);
+    let name = |os, arch, rpm| pick(&r, os, arch, rpm).unwrap();
 
-    assert_eq!(pick("macos", "aarch64"), "BHTerminal_2.1.0_aarch64.dmg");
-    assert_eq!(pick("macos", "x86_64"), "BHTerminal_2.1.0_x64.dmg");
-    assert_eq!(pick("windows", "aarch64"), "BHTerminal_2.1.0_arm64-setup.exe");
-    assert_eq!(pick("windows", "x86_64"), "BHTerminal_2.1.0_x64-setup.exe");
-    // .deb is preferred over .rpm, and amd64 is this machine's x86_64.
-    assert_eq!(pick("linux", "x86_64"), "BHTerminal_2.1.0_amd64.deb");
-    assert_eq!(pick("linux", "aarch64"), "BHTerminal_2.1.0_arm64.deb");
+    // The .pkg can quit and relaunch the app; a .dmg cannot, and is never taken.
+    assert_eq!(name("macos", "aarch64", false), "BHTerminal-2.1.0-universal.pkg");
+    assert_eq!(name("macos", "x86_64", false), "BHTerminal-2.1.0-universal.pkg");
+    assert_eq!(name("windows", "aarch64", false), "BHTerminal_2.1.0_arm64-setup.exe");
+    assert_eq!(name("windows", "x86_64", false), "BHTerminal_2.1.0_x64-setup.exe");
+    assert_eq!(name("linux", "x86_64", false), "BHTerminal_2.1.0_amd64.deb");
+    assert_eq!(name("linux", "aarch64", false), "BHTerminal_2.1.0_arm64.deb");
+    assert_eq!(name("linux", "x86_64", true), "BHTerminal-2.1.0-1.x86_64.rpm");
+    assert_eq!(name("linux", "aarch64", true), "BHTerminal-2.1.0-1.aarch64.rpm");
+
+    let found = update::pick_installer(&r, V, "macos", "aarch64", false).unwrap();
+    assert!(found.signature_url.ends_with("/BHTerminal-2.1.0-universal.pkg.sig"));
 }
 
 #[test]
-fn a_pkg_wins_over_a_dmg_on_macos() {
-    let assets = [asset("BHTerminal-2.1.0.pkg"), asset("BHTerminal_2.1.0_aarch64.dmg")];
-    assert_eq!(
-        update::pick_asset(&assets, "macos", "aarch64").unwrap().name,
-        "BHTerminal-2.1.0.pkg",
-        "the .pkg can quit and relaunch the app; the .dmg cannot"
-    );
+fn an_installer_without_its_signature_is_not_offered() {
+    assert_eq!(pick(&release("v2.1.0", &SHIPPED), "macos", "aarch64", false), None);
+    // Another file's signature does not count.
+    let other = release("v2.1.0", &["BHTerminal-2.1.0-universal.pkg", "BHTerminal_2.1.0_x64.dmg.sig"]);
+    assert_eq!(pick(&other, "macos", "aarch64", false), None);
 }
 
 #[test]
-fn never_guesses_between_two_wrong_architectures() {
-    let assets = [asset("BHTerminal_2.1.0_x64.dmg"), asset("BHTerminal_2.1.0_amd64.deb")];
-    assert!(
-        update::pick_asset(&assets, "macos", "aarch64").is_none(),
-        "an Intel dmg must not be offered to an Apple-silicon Mac"
-    );
+fn the_wrong_architecture_is_never_offered() {
+    let r = signed("v2.1.0", &["BHTerminal_2.1.0_x64-setup.exe", "BHTerminal_2.1.0_amd64.deb"]);
+    assert_eq!(pick(&r, "windows", "aarch64", false), None);
+    assert_eq!(pick(&r, "linux", "aarch64", false), None);
 }
 
 #[test]
-fn an_untrusted_asset_url_is_not_offered() {
-    let evil = Asset {
-        name: "BHTerminal_2.1.0_aarch64.dmg".into(),
-        url: "https://evil.example/BHTerminal_2.1.0_aarch64.dmg".into(),
-    };
-    assert!(update::pick_asset(&[evil], "macos", "aarch64").is_none());
+fn an_old_signed_installer_cannot_pose_as_a_new_release() {
+    let old = ["BHTerminal-2.0.17-universal.pkg", "BHTerminal_2.0.17_x64-setup.exe", "BHTerminal-2.0.17-1.x86_64.rpm"];
+    for tag in ["v9.9.9", "v64", "v17", "v2.0.17.1", "v2.0.17-1", "v86_64", "v"] {
+        for (os, rpm) in [("macos", false), ("windows", false), ("linux", true)] {
+            let found = update::evaluate(&signed(tag, &old), "2.0.16", os, "x86_64", rpm);
+            assert!(found.is_none_or(|f| f.installer.is_none()), "{tag} on {os}");
+        }
+    }
+    // The same files under their own tag are offered, so the loop can fail.
+    let real = update::evaluate(&signed("v2.0.17", &old), "2.0.16", "windows", "x86_64", false).unwrap();
+    assert_eq!(real.installer.unwrap().name, "BHTerminal_2.0.17_x64-setup.exe");
+}
+
+#[test]
+fn only_this_repositorys_releases_count() {
+    let good = "https://github.com/wpexpertinbd/BHTerminal/releases/download/v2.1.0/BHTerminal-2.1.0-universal.pkg";
+    assert!(update::is_official_asset(good));
+    for bad in [
+        "https://github.com/someone/else/releases/download/v2.1.0/BHTerminal-2.1.0-universal.pkg",
+        "https://github.com/wpexpertinbd/BHTerminalX/releases/download/v2.1.0/a.pkg",
+        "https://github.com/wpexpertinbd/BHTerminal/releases/download/../../../evil/x/a.pkg",
+        "https://github.com/wpexpertinbd/BHTerminal/releases/download/%2e%2e/a.pkg",
+        "https://github.com/wpexpertinbd/BHTerminal/releases/download/v1/a.pkg?x=1",
+        "https://objects.githubusercontent.com/a.pkg",
+        "http://github.com/wpexpertinbd/BHTerminal/releases/download/v2.1.0/a.pkg",
+    ] {
+        assert!(!update::is_official_asset(bad), "{bad}");
+    }
+
+    // A foreign installer, and a foreign signature, both take the offer away.
+    for foreign in [0, 1] {
+        let mut r = signed("v2.1.0", &["BHTerminal-2.1.0-universal.pkg"]);
+        r.assets[foreign].url = r.assets[foreign].url.replace("wpexpertinbd", "evil");
+        assert_eq!(pick(&r, "macos", "aarch64", false), None);
+    }
+}
+
+#[test]
+fn a_download_cannot_leave_its_folder() {
+    assert_eq!(update::safe_file_name("BHTerminal_2.1.0_x64-setup.exe"), "BHTerminal_2.1.0_x64-setup.exe");
+    assert_eq!(update::safe_file_name("../../etc/x y.pkg"), "_.._etc_x_y.pkg");
+    assert_eq!(update::safe_file_name(".."), "BHTerminal-update");
 }
 
 #[test]
 fn evaluate_reports_only_a_genuinely_newer_release() {
-    let r = release("v2.1.0", &["BHTerminal_2.1.0_aarch64.dmg"]);
-    let found = update::evaluate(&r, "2.0.0", "macos", "aarch64").unwrap();
+    let r = signed("v2.1.0", &["BHTerminal-2.1.0-universal.pkg"]);
+    let found = update::evaluate(&r, "2.0.0", "macos", "aarch64", false).unwrap();
     assert_eq!(found.version, "2.1.0");
-    assert_eq!(found.download_name.as_deref(), Some("BHTerminal_2.1.0_aarch64.dmg"));
+    assert_eq!(found.installer.unwrap().name, "BHTerminal-2.1.0-universal.pkg");
 
-    assert!(update::evaluate(&r, "2.1.0", "macos", "aarch64").is_none());
-    assert!(update::evaluate(&r, "2.2.0", "macos", "aarch64").is_none());
+    assert!(update::evaluate(&r, "2.1.0", "macos", "aarch64", false).is_none());
+    assert!(update::evaluate(&r, "2.2.0", "macos", "aarch64", false).is_none());
 }
 
 #[test]
 fn a_release_with_no_matching_asset_still_offers_the_page() {
-    let r = release("v2.1.0", &["BHTerminal_2.1.0_x64-setup.exe"]);
-    let found = update::evaluate(&r, "2.0.0", "macos", "aarch64").unwrap();
-    assert_eq!(found.download_url, None);
-    assert!(found.page_url.starts_with("https://github.com/"));
+    let r = signed("v2.1.0", &["BHTerminal_2.1.0_x64-setup.exe"]);
+    let found = update::evaluate(&r, "2.0.0", "macos", "aarch64", false).unwrap();
+    assert_eq!(found.installer, None);
+    assert_eq!(found.page_url, "https://github.com/wpexpertinbd/BHTerminal/releases/tag/v2.1.0");
 }
 
 #[test]
 fn a_tampered_page_url_is_replaced_not_followed() {
-    let mut r = release("v2.1.0", &[]);
-    r.html_url = "https://evil.example/pwn".into();
-    let found = update::evaluate(&r, "2.0.0", "linux", "x86_64").unwrap();
-    assert_eq!(found.page_url, "https://github.com/wpexpertinbd/BHTerminal/releases/latest");
+    for bad in ["https://evil.example/pwn", "https://github.com/evil/BHTerminal/releases/tag/v2.1.0"] {
+        let mut r = release("v2.1.0", &[]);
+        r.html_url = bad.into();
+        let found = update::evaluate(&r, "2.0.0", "linux", "x86_64", false).unwrap();
+        assert_eq!(found.page_url, update::RELEASES_PAGE);
+    }
 }

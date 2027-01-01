@@ -4,7 +4,9 @@
 //! API allows cross-origin reads — but every decision made from the response
 //! lives here, where it can be tested and where a tampered response cannot
 //! reach past it: the version comparison, which asset belongs to this machine,
-//! and above all the allow-list that keeps the download on GitHub's own hosts.
+//! and the allow-list that keeps the download on this repository's releases.
+//! An installer is offered only together with its signature file; what the
+//! signature says is checked after the download (see `signature`).
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +15,8 @@ pub struct Asset {
     pub name: String,
     #[serde(rename = "browser_download_url")]
     pub url: String,
+    #[serde(default)]
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -28,11 +32,21 @@ pub struct Release {
 #[serde(rename_all = "camelCase")]
 pub struct Available {
     pub version: String,
-    /// The installer for this machine, when the release has one.
-    pub download_url: Option<String>,
-    pub download_name: Option<String>,
+    /// The installer for this machine, when the release has a signed one.
+    pub installer: Option<Installer>,
     /// Always set: somewhere to send the user if there is no matching asset.
     pub page_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Installer {
+    pub name: String,
+    pub size: u64,
+    /// Not sent to the webview, which has no use for them.
+    #[serde(skip)]
+    pub url: String,
+    #[serde(skip)]
+    pub signature_url: String,
 }
 
 /// Numeric, component-wise, so 1.10.0 is newer than 1.9.3 — which a string
@@ -80,14 +94,29 @@ pub fn is_trusted_download(raw: &str) -> bool {
         || host.ends_with(".githubusercontent.com")
 }
 
-/// Which installer belongs to this machine. The extension order is the
-/// preference for that platform: a .pkg can quit and relaunch the app where a
-/// .dmg cannot, and a .deb is right far more often than an .rpm.
-fn wanted_extensions(os: &str) -> &'static [&'static str] {
+pub const RELEASES_PAGE: &str = "https://github.com/wpexpertinbd/BHTerminal/releases/latest";
+
+/// Where every official installer and signature lives.
+pub const ASSET_PREFIX: &str = "https://github.com/wpexpertinbd/BHTerminal/releases/download/";
+
+/// Being on GitHub is not enough: anyone can publish a release in a
+/// repository of their own.
+pub fn is_official_asset(url: &str) -> bool {
+    is_trusted_download(url)
+        && url.strip_prefix(ASSET_PREFIX).is_some_and(|rest| {
+            !rest.contains("..") && !rest.contains(['?', '#', '%', '\\'])
+        })
+}
+
+/// Which installer belongs to this machine. The app opens the file itself, so
+/// only the kind that can replace a running copy is taken: a .pkg quits and
+/// relaunches the app where a .dmg cannot. `rpm`: a Linux without dpkg.
+fn wanted_extension(os: &str, rpm: bool) -> &'static str {
     match os {
-        "macos" => &[".pkg", ".dmg"],
-        "windows" => &["-setup.exe", ".msi", ".exe"],
-        _ => &[".deb", ".rpm", ".AppImage"],
+        "macos" => ".pkg",
+        "windows" => "-setup.exe",
+        _ if rpm => ".rpm",
+        _ => ".deb",
     }
 }
 
@@ -100,51 +129,75 @@ fn arch_aliases(arch: &str) -> &'static [&'static str] {
     }
 }
 
-pub fn pick_asset<'a>(assets: &'a [Asset], os: &str, arch: &str) -> Option<&'a Asset> {
+fn names_an_architecture(name: &str) -> bool {
+    ["aarch64", "arm64", "x86_64", "amd64", "x64"].iter().any(|a| name.contains(a))
+}
+
+/// This machine's installer, if the release carries it AND its signature. The
+/// name must hold the release's version: the name is part of what is signed,
+/// so an old signed installer cannot be passed off as a new release.
+pub fn pick_installer(release: &Release, version: &str, os: &str, arch: &str, rpm: bool) -> Option<Installer> {
     let aliases = arch_aliases(arch);
-    for ext in wanted_extensions(os) {
-        let matching: Vec<&Asset> = assets
-            .iter()
-            .filter(|a| a.name.ends_with(ext) && is_trusted_download(&a.url))
-            .collect();
-        // Prefer this machine's architecture; fall back to a single
-        // unambiguous asset, but never guess between two of the wrong one.
-        if let Some(hit) = matching
-            .iter()
-            .find(|a| aliases.iter().any(|al| a.name.to_ascii_lowercase().contains(al)))
-        {
-            return Some(hit);
-        }
-        if matching.len() == 1
-            && !["aarch64", "arm64", "x86_64", "amd64", "x64"]
-                .iter()
-                .any(|a| matching[0].name.to_ascii_lowercase().contains(a))
-        {
-            return Some(matching[0]);
-        }
-    }
-    None
+    let fits = |asset: &&Asset| {
+        let name = asset.name.to_ascii_lowercase();
+        name.ends_with(wanted_extension(os, rpm))
+            && has_version(&name, version)
+            && is_official_asset(&asset.url)
+            // A name with no architecture in it (or "universal") fits every
+            // machine; the wrong one never does.
+            && (!names_an_architecture(&name) || aliases.iter().any(|a| name.contains(a)))
+    };
+    release.assets.iter().filter(fits).find_map(|asset| {
+        let wanted = format!("{}.sig", asset.name);
+        let signature = release.assets.iter().find(|s| s.name == wanted && is_official_asset(&s.url))?;
+        Some(Installer {
+            name: asset.name.clone(),
+            size: asset.size,
+            url: asset.url.clone(),
+            signature_url: signature.url.clone(),
+        })
+    })
+}
+
+/// Our files are all called `BHTerminal_<version>_…` or `BHTerminal-<version>-…`,
+/// and the version has to stand exactly there: merely containing it would let a
+/// release tagged `v64` claim last year's `…_x64-setup.exe`.
+fn has_version(name: &str, version: &str) -> bool {
+    !version.is_empty()
+        && name
+            .strip_prefix("bhterminal")
+            .and_then(|rest| rest.strip_prefix(['-', '_']))
+            .and_then(|rest| rest.strip_prefix(version))
+            .is_some_and(|rest| rest.starts_with(['-', '_']))
+}
+
+/// A file name from a release is reduced to plain characters before it becomes
+/// part of a path.
+pub fn safe_file_name(name: &str) -> String {
+    let plain: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let plain = plain.trim_start_matches('.');
+    if plain.is_empty() { "BHTerminal-update".into() } else { plain.into() }
 }
 
 /// `None` means "not an update" — the only honest answers are "newer version,
 /// here it is" and "nothing newer". A failed check is the caller's to report,
 /// and must never be reported as up to date.
-pub fn evaluate(release: &Release, current: &str, os: &str, arch: &str) -> Option<Available> {
+pub fn evaluate(release: &Release, current: &str, os: &str, arch: &str, rpm: bool) -> Option<Available> {
     let version = release.tag_name.trim_start_matches(['v', 'V', ' ']).to_string();
     if !is_newer(&version, current) {
         return None;
     }
-    let asset = pick_asset(&release.assets, os, arch);
-    let page_url = if is_trusted_download(&release.html_url) {
+    let installer = pick_installer(release, &version, os, arch, rpm);
+    let page_url = if is_trusted_download(&release.html_url)
+        && release.html_url.starts_with("https://github.com/wpexpertinbd/BHTerminal/releases/")
+    {
         release.html_url.clone()
     } else {
         // A tampered html_url is replaced, not followed.
-        "https://github.com/wpexpertinbd/BHTerminal/releases/latest".into()
+        RELEASES_PAGE.into()
     };
-    Some(Available {
-        version,
-        download_url: asset.map(|a| a.url.clone()),
-        download_name: asset.map(|a| a.name.clone()),
-        page_url,
-    })
+    Some(Available { version, installer, page_url })
 }

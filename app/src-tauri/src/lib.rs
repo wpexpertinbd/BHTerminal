@@ -3,6 +3,7 @@
 //! talks to the OS and the webview.
 
 mod archive;
+mod clipboard;
 mod edit;
 // vault_file() is part of the paths contract but only the Vault opens it.
 #[allow(dead_code)]
@@ -964,6 +965,7 @@ pub fn run() {
         .manage(vnc)
         .manage(vault)
         .manage(tunnels.clone())
+        .manage(updater::UpdateState::default())
         .invoke_handler(tauri::generate_handler![
             load_workspace,
             open_terminal,
@@ -1007,7 +1009,8 @@ pub fn run() {
             transfer::import_apply,
             updater::update_query,
             updater::update_evaluate,
-            updater::update_open,
+            updater::update_open_page,
+            updater::update_install,
             save_snippet,
             delete_snippet,
             tunnel_start,
@@ -1020,6 +1023,7 @@ pub fn run() {
             set_window_theme,
             archive::sftp_compress,
             archive::sftp_extract,
+            clipboard::copy_text,
             edit::read_text_file,
             edit::write_text_file,
             edit::file_mtime,

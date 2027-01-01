@@ -41,7 +41,7 @@ You'll get a response as soon as possible.
   VNC server could otherwise read or poison the local clipboard.
 - **Hardened Runtime** is enabled on release builds.
 
-## The update check and the webview's network reach
+## Updates and the webview's network reach
 
 The update check reads `https://api.github.com/repos/wpexpertinbd/BHTerminal/releases/latest`
 and nothing else. That one origin is named in `connect-src`, and it is the entire
@@ -49,16 +49,22 @@ network reach of the webview: no remote content is ever loaded into it, and ever
 other origin is refused by the CSP.
 
 The response is judged in Rust, not in the webview. The version comparison is
-numeric (so 1.10 is newer than 1.9), the installer is matched to this platform and
-architecture, and the download URL must be HTTPS on GitHub's own hosts —
-`github.com`, `objects.githubusercontent.com` or a subdomain of either. A lookalike
-such as `github.com.evil.example`, a URL carrying userinfo, or a bare IP address is
-refused. That check runs again at the moment the URL is opened, because that is the
-call that acts on it.
+numeric (so 1.10 is newer than 1.9), and the installer is matched to this platform
+and architecture. The webview cannot name a URL: it can only ask for the update
+that was found, or for its page.
 
-BHTerminal does not download or run an installer itself. It hands the URL to your
-browser, so you can see what you are getting and where it came from before anything
-is installed — which matters more than usual for an app that is self-signed.
+**Every installer is signed by BiswasHost.** Beside each one is a `.sig` file: an
+Ed25519 signature over the app's name, the file's name (and so its version) and its
+SHA-256. The private key is not on GitHub, so somebody who got into the release page
+still could not make a file the app opens, nor pass off an old version as a new one.
+
+When you click **Install**, BHTerminal downloads the file over HTTPS from this
+repository's releases, into a new folder only you can open, and checks the
+signature. A file that fails is deleted and never opened. A release without a
+signature is not offered for install at all, only its page.
+
+Nothing is installed silently. On macOS and Windows the system's own installer opens
+and asks; on Linux the checked package is shown to you.
 
 ## Master password
 

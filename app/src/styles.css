@@ -368,12 +368,14 @@ body {
   border-top: 1px solid var(--line); padding: 9px 12px;
   font-size: 12px; line-height: 1.4; background: var(--update-bg);
 }
-.update-actions { display: flex; gap: 6px; margin-top: 7px; }
+.update-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
 .update-actions button {
   font: inherit; font-size: 12px; padding: 4px 10px; border: 1px solid var(--line);
   background: var(--surface); border-radius: 6px; cursor: pointer;
 }
 .update-actions .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.update-actions button:disabled { opacity: .6; cursor: default; }
+.update-note { margin: 7px 0 0; color: var(--muted); overflow-wrap: anywhere; }
 /* END BHTERM-UPDATE */
 
 /* BHTERM-TUNNELS */

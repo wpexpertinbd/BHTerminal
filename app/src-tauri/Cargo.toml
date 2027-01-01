@@ -37,6 +37,17 @@ tokio = { version = "1", features = ["net", "io-util", "rt", "time", "macros"] }
 tokio-tungstenite = "0.28"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 rand = "0.8"
+sha2 = "0.10"
+
+# The updater's download (GitHub, HTTPS only). macOS and Windows use the
+# system's own TLS, which needs no C compiler for the cross-built targets;
+# Linux has no such thing that every distribution ships in one version.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -57,8 +57,9 @@ reference the Rust version was ported from, and is no longer the shipping build.
 - **Closing the window does not quit it.** BHTerminal stays in the menu bar with your
   sessions, forwards and SFTP connections alive; click the icon to bring the window
   back, and **Quit BHTerminal** from its menu when you really mean it.
-- **Update check** — finds the right installer for your machine and opens it in your
-  browser. It never downloads or runs anything itself; see [`SECURITY.md`](SECURITY.md).
+- **Signed updates** — finds the right installer for your machine, downloads it when you
+  ask, and opens it only if BiswasHost's signature on it is valid. Nothing is installed
+  behind your back; see [`SECURITY.md`](SECURITY.md).
 - **Right-click the terminal** for copy, copy everything, paste, select all and
   clear; right-click the file browser for everything described above.
 - **Drag the edge of either side pane** to resize it, or collapse it entirely to give

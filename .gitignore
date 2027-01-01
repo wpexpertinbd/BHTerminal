@@ -20,3 +20,6 @@ dist/
 /app/dist/
 /app/src-tauri/gen/
 /target.noindex/
+
+# Internal working notes stay on this Mac, like every BH repo (never published).
+CLAUDE.md

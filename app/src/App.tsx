@@ -929,18 +929,24 @@ export default function App() {
           <div className="update">
             <strong>BHTerminal {update.available.version} is out.</strong>
             <div className="update-actions">
+              {update.available.installer && (
+                <button className="primary" disabled={update.installing} onClick={() => update.install(update.available!.version)}>
+                  {update.installing ? "Downloading…" : "Install"}
+                </button>
+              )}
               <button
-                className="primary"
-                onClick={() =>
-                  api
-                    .updateOpen(update.available!.downloadUrl ?? update.available!.pageUrl)
-                    .catch((e) => setError(String(e)))
-                }
+                className={update.available.installer ? undefined : "primary"}
+                onClick={() => api.updateOpenPage().catch((e) => setError(String(e)))}
               >
-                {update.available.downloadUrl ? "Download" : "See the release"}
+                What's new
               </button>
               <button onClick={update.dismiss}>Later</button>
             </div>
+            {update.available.installer && (
+              <p className="update-note" role="status">
+                {update.installNote ?? "Installing closes BHTerminal and its open sessions."}
+              </p>
+            )}
           </div>
         )}
         {update.error && <div className="error">{update.error}</div>}

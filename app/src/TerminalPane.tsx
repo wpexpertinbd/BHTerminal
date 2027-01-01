@@ -4,7 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { api, Channel, decodeChunk, type PtyEvent } from "./api";
 import { TERMINAL_THEMES, type TerminalFont } from "./theme";
 import { ContextMenu, type MenuAction } from "./ContextMenu";
-import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { readText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   findEarlyHangup,
   findHostKeyChange,
@@ -218,10 +218,10 @@ export function TerminalPane({
       return;
     }
     try {
-      // The plugin goes through the OS clipboard directly. navigator.clipboard
+      // This goes through the OS clipboard directly. navigator.clipboard
       // needs a secure context and a user gesture, and a webview can refuse it
       // with no explanation — which is not a thing to discover mid-paste.
-      await writeText(text);
+      await api.copyText(text);
       setNotice(`${what} copied`);
     } catch {
       try {

@@ -102,13 +102,12 @@ export interface ImportResult {
 export interface UpdateQuery {
   url: string;
   currentVersion: string;
-  releasesPage: string;
 }
 
 export interface Available {
   version: string;
-  downloadUrl: string | null;
-  downloadName: string | null;
+  /** Only set when the release has a signed installer for this computer. */
+  installer: { name: string; size: number } | null;
   pageUrl: string;
 }
 
@@ -256,6 +255,8 @@ export const api = {
   /** Where a remote file is staged locally while it is being edited. */
   editScratchPath: (hostId: string, remote: string) =>
     invoke<string>("edit_scratch_path", { hostId, remote }),
+  /** Not the clipboard plugin's writeText: that one leaks on macOS. */
+  copyText: (text: string) => invoke<void>("copy_text", { text }),
   readTextFile: (path: string) => invoke<string>("read_text_file", { path }),
   writeTextFile: (path: string, contents: string) =>
     invoke<void>("write_text_file", { path, contents }),
@@ -286,7 +287,10 @@ export const api = {
   /** null = nothing newer. A FAILED check throws, and must never be shown as
    *  "up to date" — that hides the real state. */
   updateEvaluate: (body: string) => invoke<Available | null>("update_evaluate", { body }),
-  updateOpen: (url: string) => invoke<void>("update_open", { url }),
+  updateOpenPage: () => invoke<void>("update_open_page"),
+  /** Downloads the update that was found, checks its signature and opens it;
+   *  resolves to what the user should do next. */
+  updateInstall: () => invoke<string>("update_install"),
 };
 
 /** Remote paths are always "/"-separated whatever the local platform is. */
