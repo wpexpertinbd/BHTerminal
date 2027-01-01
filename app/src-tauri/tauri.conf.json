@@ -36,7 +36,7 @@
     "category": "DeveloperTool",
     "shortDescription": "SSH · SFTP · VNC client for macOS, Windows and Linux.",
     "longDescription": "A fast, native SSH, SFTP and VNC client — a free MobaXterm / Termius alternative. Saved-session tree, real ssh terminals with tabs and split panes, a file browser that shares the terminal's connection, port forwarding, and encrypted backups.",
-    "copyright": "Copyright (c) 2026 Benjamin Biswas (BiswasHost)",
+    "copyright": "Copyright (c) 2026 BiswasHost",
     "macOS": { "minimumSystemVersion": "11.0" },
     "windows": { "nsis": { "installMode": "currentUser", "languages": ["English"] } },
     "linux": { "deb": { "depends": [] } }
