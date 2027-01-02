@@ -384,6 +384,26 @@ fn the_effective_config_comes_from_ssh_itself_and_honours_an_alias() {
     assert_eq!(ssh::parse_effective_config("hostname x\n").alias, None);
 }
 
+/// "Trust new key" failed for every Windows user with a blank in the name: it
+/// looked for the key in `C:\Users\Some`.
+#[test]
+fn a_saved_key_file_under_a_folder_with_a_blank_is_one_path() {
+    let files = |list: &str| ssh::parse_effective_config(&format!("userknownhostsfile {list}\r\n")).files;
+    // As OpenSSH 9.5 for Windows prints it (names made up).
+    assert_eq!(
+        files(r"C:\Users\Some One/.ssh/known_hosts C:\Users\Some One/.ssh/known_hosts2"),
+        vec![r"C:\Users\Some One/.ssh/known_hosts", r"C:\Users\Some One/.ssh/known_hosts2"]
+    );
+    assert_eq!(
+        files(r"C:\Users\Some One/.ssh/known_hosts C:/My Keys/kh two \\nas\Team Share\kh ~/x"),
+        vec![r"C:\Users\Some One/.ssh/known_hosts", "C:/My Keys/kh two", r"\\nas\Team Share\kh", "~/x"]
+    );
+    assert_eq!(files("/Users/x/My Keys/kh /etc/kh"), vec!["/Users/x/My Keys/kh", "/etc/kh"]);
+    assert_eq!(files("/a  b/kh"), vec!["/a  b/kh"], "two blanks stay two");
+    assert_eq!(files("none"), vec!["none"]);
+    assert!(files("").is_empty());
+}
+
 #[test]
 fn the_effective_config_query_never_connects_and_refuses_option_shaped_values() {
     let mut h = host();

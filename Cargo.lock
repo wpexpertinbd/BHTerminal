@@ -295,7 +295,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bhterm-core"
-version = "2.0.18"
+version = "2.0.19"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "bhterminal"
-version = "2.0.18"
+version = "2.0.19"
 dependencies = [
  "base64 0.22.1",
  "bhterm-core",
@@ -336,6 +336,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

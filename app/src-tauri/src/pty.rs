@@ -68,7 +68,7 @@ struct LogFile {
 }
 
 struct Session {
-    master: Box<dyn MasterPty + Send>,
+    master: SharedMaster,
     writer: SharedWriter,
     child: SharedChild,
     log: LogSink,
@@ -78,6 +78,43 @@ struct Session {
 /// HOW the session ended. ssh exits 255 when it refused to connect (a changed
 /// host key, among others); without the real code every ending looked alike.
 type SharedChild = Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>;
+
+/// The pty's own handle. Empty once the console behind it has been closed:
+/// on Windows that happens when the program ends (see `close_console_at_end`),
+/// elsewhere only when the session is closed.
+type SharedMaster = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
+
+/// Windows only: closes the console once its program has ended, which is what
+/// lets the reader thread see the end at all.
+///
+/// ⚠️ A Unix pty gives EOF when its last program exits. A Windows console does
+/// NOT: its output pipe stays open until the console itself is closed, and the
+/// session owned it until the user closed the tab. So the reader waited for
+/// ever and no Exit ever reached the pane — no "Disconnected", no "trust the
+/// new key", no exit code, on every Windows build up to 2.0.18.
+///
+/// Waits on the process itself (no polling). The console is closed with no
+/// lock held: on older Windows versions that call blocks until the reader has
+/// taken the last of the output.
+#[cfg(windows)]
+fn close_console_at_end(child: SharedChild, master: SharedMaster) {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+
+    std::thread::spawn(move || {
+        let Some(process) = child.lock().unwrap().as_raw_handle() else { return };
+        // SAFETY: the handle belongs to `child`, which this thread keeps alive
+        // and which never closes it before it is dropped.
+        if unsafe { WaitForSingleObject(process as _, INFINITE) } != WAIT_OBJECT_0 {
+            return;
+        }
+        // Older consoles paint on a timer, so the last lines may still be on
+        // their way to the pipe.
+        std::thread::sleep(Duration::from_millis(100));
+        let console = master.lock().unwrap().take();
+        drop(console);
+    });
+}
 
 #[derive(Default)]
 pub struct PtyRegistry {
@@ -140,9 +177,12 @@ impl PtyRegistry {
 
         let log: LogSink = Arc::new(Mutex::new(None));
         let log_for_reader = Arc::clone(&log);
+        let master: SharedMaster = Arc::new(Mutex::new(Some(pair.master)));
+        #[cfg(windows)]
+        close_console_at_end(Arc::clone(&child), Arc::clone(&master));
         self.sessions.lock().unwrap().insert(
             id.clone(),
-            Session { master: pair.master, writer, child, log },
+            Session { master, writer, child, log },
         );
 
         // One blocking reader per pane. A pty read has no async story worth
@@ -151,9 +191,14 @@ impl PtyRegistry {
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             let mut filler = SecretFiller::new(auth, fill_writer);
+            let mut listening = true;
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
+                    // A Windows console has to be emptied even when nobody
+                    // listens any more: with its pipe full the program stops,
+                    // and on older versions closing the console waits for ever.
+                    Ok(_) if !listening => {}
                     Ok(n) => {
                         let notes = filler.observe(&buf[..n]);
                         // Only what the server SENT is logged, never what was
@@ -165,13 +210,22 @@ impl PtyRegistry {
                             let _ = sink.file.write_all(&buf[..n]);
                         }
                         if !on_event(PtyEvent::Output { data: B64.encode(&buf[..n]) }) {
-                            return; // the receiver went away: nobody to tell
+                            // The receiver went away: nobody to tell.
+                            if cfg!(windows) {
+                                listening = false;
+                                continue;
+                            }
+                            return;
                         }
                         // After the server's own output, so a line reads in the
                         // order things happened. Display only: never logged,
                         // never sent to the server.
                         for note in notes {
                             if !on_event(PtyEvent::Output { data: B64.encode(note.as_bytes()) }) {
+                                if cfg!(windows) {
+                                    listening = false;
+                                    break;
+                                }
                                 return;
                             }
                         }
@@ -212,8 +266,11 @@ impl PtyRegistry {
     pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
         let sessions = self.sessions.lock().unwrap();
         let session = sessions.get(id).ok_or("no such terminal")?;
-        session
-            .master
+        let master = session.master.lock().unwrap();
+        // The program has ended and its console is closed: the pane can still
+        // be resized to read what it printed, there is just nobody to tell.
+        let Some(master) = master.as_ref() else { return Ok(()) };
+        master
             .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .map_err(|e| e.to_string())
     }
@@ -221,10 +278,17 @@ impl PtyRegistry {
     /// Explicit close is the ONLY thing that ends a session — see the note at
     /// the top of this file.
     pub fn close(&self, id: &str) {
-        if let Some(session) = self.sessions.lock().unwrap().remove(id) {
-            let mut child = session.child.lock().unwrap();
-            let _ = child.kill();
-            let _ = child.wait();
+        // Taken out first, so the registry is not locked while the program is
+        // killed and its console closed: other tabs keep working meanwhile.
+        let session = self.sessions.lock().unwrap().remove(id);
+        if let Some(session) = session {
+            {
+                let mut child = session.child.lock().unwrap();
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let console = session.master.lock().unwrap().take();
+            drop(console);
         }
     }
 
@@ -429,7 +493,7 @@ impl SecretFiller {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))] // its stand-in for ssh is /bin/sh; Windows has windows_tests below
 mod tests {
     use super::*;
     use base64::Engine;
@@ -670,7 +734,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod log_tests {
     use super::*;
 
@@ -738,5 +802,136 @@ mod log_tests {
         let path = std::env::temp_dir().join("bhterm-nope.log");
         assert!(registry.start_logging("missing", &path).is_err());
         assert!(!path.exists(), "no file is created for a pane that does not exist");
+    }
+}
+
+/// Windows consoles end differently from Unix ptys, and nothing tested them:
+/// up to 2.0.18 the end of a program never reached the pane there.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::sync::mpsc::{self, Receiver};
+
+    fn start(registry: &PtyRegistry, id: &str, command: &str) -> Receiver<PtyEvent> {
+        let (tx, rx) = mpsc::channel::<PtyEvent>();
+        registry
+            .spawn(
+                id.into(),
+                "cmd.exe",
+                &["/d".to_string(), "/c".to_string(), command.to_string()],
+                80,
+                24,
+                AuthSecrets::default(),
+                move |e| tx.send(e).is_ok(),
+            )
+            .expect("spawn");
+        rx
+    }
+
+    /// What the program printed, and the exit code if the pane was told of the
+    /// end within `limit`.
+    fn follow(
+        registry: &PtyRegistry,
+        id: &str,
+        rx: &Receiver<PtyEvent>,
+        limit: Duration,
+    ) -> (String, Option<Option<i32>>) {
+        let started = Instant::now();
+        let mut out = Vec::new();
+        let mut answered = false;
+        while started.elapsed() < limit {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(PtyEvent::Output { data }) => {
+                    out.extend(B64.decode(data).unwrap());
+                    // The console asks where the cursor is and waits for the
+                    // answer; in the app xterm.js gives it.
+                    if !answered && out.windows(4).any(|w| w == b"\x1b[6n") {
+                        answered = true;
+                        registry.write(id, b"\x1b[1;1R").unwrap();
+                    }
+                }
+                Ok(PtyEvent::Exit { code }) => {
+                    return (String::from_utf8_lossy(&out).into_owned(), Some(code));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        (String::from_utf8_lossy(&out).into_owned(), None)
+    }
+
+    #[test]
+    fn the_end_of_the_program_reaches_the_pane_with_its_code() {
+        for want in [255, 0, 7] {
+            let registry = PtyRegistry::default();
+            let rx = start(&registry, "t", &format!("exit {want}"));
+            let (out, end) = follow(&registry, "t", &rx, Duration::from_secs(15));
+            assert_eq!(end, Some(Some(want)), "no end, or the wrong code; printed: {out:?}");
+            registry.close("t");
+        }
+    }
+
+    /// Nobody listens any more (the window is gone) while the program prints
+    /// far more than the pipe holds: it must still be able to finish.
+    #[test]
+    fn a_program_nobody_listens_to_can_still_finish() {
+        let registry = PtyRegistry::default();
+        let rx = start(&registry, "t", "for /L %i in (1,1,20000) do @echo line-%i");
+        registry.write("t", b"\x1b[1;1R").unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).expect("some output");
+        drop(rx);
+        let child = Arc::clone(&registry.sessions.lock().unwrap()["t"].child);
+        let started = Instant::now();
+        let mut ended = None;
+        while ended.is_none() && started.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(50));
+            ended = child.lock().unwrap().try_wait().unwrap();
+        }
+        assert_eq!(ended.map(|s| s.exit_code()), Some(0), "stuck on a full pipe");
+        registry.close("t");
+    }
+
+    /// The console is closed when the program ends: nothing it printed may be
+    /// lost by that, and a program still running must not be cut short.
+    #[test]
+    fn everything_printed_before_the_end_arrives() {
+        let registry = PtyRegistry::default();
+        let rx = start(
+            &registry,
+            "t",
+            "(for /L %i in (1,1,2000) do @echo line-%i) & ping -n 3 127.0.0.1 >nul & echo the-last-line",
+        );
+        let (out, end) = follow(&registry, "t", &rx, Duration::from_secs(60));
+        assert_eq!(end, Some(Some(0)));
+        assert!(out.contains("line-2000"), "the long part is cut: …{:?}", &out[out.len().saturating_sub(200)..]);
+        assert!(out.contains("the-last-line"), "the last line is lost: …{:?}", &out[out.len().saturating_sub(200)..]);
+    }
+
+    /// The pane stays open after the end, to be read and resized, until the
+    /// user closes it.
+    #[test]
+    fn an_ended_session_can_still_be_resized_and_closed() {
+        let registry = PtyRegistry::default();
+        let rx = start(&registry, "t", "exit 3");
+        assert_eq!(follow(&registry, "t", &rx, Duration::from_secs(15)).1, Some(Some(3)));
+        assert!(registry.resize("t", 100, 30).is_ok());
+        assert!(registry.is_running("t"), "only closing the tab removes it");
+        registry.close("t");
+        assert!(!registry.is_running("t"));
+        assert!(registry.resize("t", 100, 30).is_err());
+    }
+
+    /// One session ending must not touch the next one, and closing a running
+    /// one must end it.
+    #[test]
+    fn the_end_of_one_session_leaves_the_others_running() {
+        let registry = PtyRegistry::default();
+        let long = start(&registry, "long", "ping -n 60 127.0.0.1 >nul");
+        let short = start(&registry, "short", "exit 1");
+        assert_eq!(follow(&registry, "short", &short, Duration::from_secs(15)).1, Some(Some(1)));
+        assert_eq!(follow(&registry, "long", &long, Duration::from_secs(2)).1, None, "ended too early");
+        assert!(registry.resize("long", 100, 30).is_ok());
+        registry.close("long");
+        assert!(follow(&registry, "long", &long, Duration::from_secs(10)).1.is_some(), "closing must end it");
     }
 }

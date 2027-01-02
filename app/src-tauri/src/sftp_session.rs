@@ -127,6 +127,41 @@ fn with_ssh_said(base: String, said: &Mutex<String>) -> String {
     format!("{base} — ssh said: {short}")
 }
 
+/// Whether ssh refused because the server's saved key no longer matches, as
+/// opposed to a server it has never seen ("Host key verification failed." ends
+/// both). Trying again cannot change the answer. Asked of everything ssh said,
+/// not of the shortened message: a long name or a jump host pushes it out.
+fn host_key_changed(said: &Mutex<String>) -> bool {
+    said.lock().is_ok_and(|s| s.contains("has changed and you have requested strict checking"))
+}
+
+/// Why one attempt to open the channel failed.
+struct OpenError {
+    message: String,
+    /// Only the user can settle this; another attempt gets the same answer.
+    host_key_changed: bool,
+}
+
+impl From<String> for OpenError {
+    fn from(message: String) -> Self {
+        OpenError { message, host_key_changed: false }
+    }
+}
+
+impl From<&str> for OpenError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl From<OpenError> for String {
+    fn from(e: OpenError) -> Self {
+        e.message
+    }
+}
+
+const PANE_CLOSED: &str = "stopped connecting: the file pane was closed";
+
 /// Hands every wait its own number, so a newer wait for the same host (or an
 /// explicit cancel) can tell an older one to stop.
 static WAIT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -151,6 +186,12 @@ impl SftpRegistry {
     /// retrying is cheap). A ZERO timeout means exactly ONE attempt: used
     /// where each try is a login the server counts, and where the caller has a
     /// better plan than retrying (`wait_for_master`).
+    ///
+    /// The retries stop early when the server's key has CHANGED (only the user
+    /// can settle that, so the pane must say so instead of "Connecting…"), and
+    /// when the file pane goes away (`cancel_wait`): a refused terminal closes
+    /// its file pane, and nothing should keep dialling the server after that.
+    /// An UNKNOWN key is retried — someone may be typing "yes" next door.
     pub fn connect(
         &self,
         host_key: String,
@@ -164,17 +205,45 @@ impl SftpRegistry {
         }
 
         let deadline = Instant::now() + timeout;
-        let last_error: String;
+        let ticket = (!timeout.is_zero()).then(|| self.start_wait(&host_key));
+        let result = self.keep_trying(&host_key, program, args, env, deadline, ticket);
+        if let Some(mine) = ticket {
+            self.end_wait(&host_key, mine);
+        }
+        result
+    }
+
+    fn keep_trying(
+        &self,
+        host_key: &str,
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+        deadline: Instant,
+        ticket: Option<u64>,
+    ) -> Result<Arc<SftpSession>, String> {
         loop {
             match Self::try_open(program, args, env) {
                 Ok(session) => {
                     let session = Arc::new(session);
                     let mut sessions = self.sessions.lock().unwrap();
+                    // Closed while this login was under way: kept, it would be
+                    // an ssh with no terminal and nothing left to end it.
+                    // Asked with the map locked — `prune` cancels first and
+                    // looks for sessions second, so one of the two sees it.
+                    if ticket.is_some_and(|mine| !self.still_waiting(host_key, mine)) {
+                        drop(sessions);
+                        if let Ok(mut child) = session.child.lock() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                        return Err(PANE_CLOSED.into());
+                    }
                     // Two connects can race (a double click on "Try again", a
                     // remount). Keep the first session and stop the second's
                     // ssh — replacing the map entry would leave it running
                     // with nothing able to close it.
-                    if let Some(winner) = sessions.get(&host_key) {
+                    if let Some(winner) = sessions.get(host_key) {
                         let winner = winner.clone();
                         drop(sessions);
                         if let Ok(mut child) = session.child.lock() {
@@ -183,19 +252,40 @@ impl SftpRegistry {
                         }
                         return Ok(winner);
                     }
-                    sessions.insert(host_key, session.clone());
+                    sessions.insert(host_key.to_string(), session.clone());
                     return Ok(session);
                 }
                 Err(e) => {
-                    if Instant::now() >= deadline {
-                        last_error = e;
-                        break;
+                    if Instant::now() >= deadline || e.host_key_changed {
+                        return Err(e.message);
                     }
                 }
             }
             std::thread::sleep(Duration::from_millis(1200));
+            if ticket.is_some_and(|mine| !self.still_waiting(host_key, mine)) {
+                return Err(PANE_CLOSED.into());
+            }
         }
-        Err(last_error)
+    }
+
+    /// Registers a wait for this host. It replaces any older one, which then
+    /// stops at its next look.
+    fn start_wait(&self, host_key: &str) -> u64 {
+        let mine = WAIT_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        self.waiting.lock().unwrap().insert(host_key.to_string(), mine);
+        mine
+    }
+
+    fn still_waiting(&self, host_key: &str, mine: u64) -> bool {
+        self.waiting.lock().unwrap().get(host_key) == Some(&mine)
+    }
+
+    /// Forgets this wait, leaving a newer one for the same host alone.
+    fn end_wait(&self, host_key: &str, mine: u64) {
+        let mut waiting = self.waiting.lock().unwrap();
+        if waiting.get(host_key) == Some(&mine) {
+            waiting.remove(host_key);
+        }
     }
 
     /// Blocks until the terminal's shared connection to this host exists.
@@ -213,25 +303,18 @@ impl SftpRegistry {
         check_args: &[String],
         max_wait: Duration,
     ) -> Result<(), String> {
-        let mine = WAIT_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-        self.waiting.lock().unwrap().insert(host_key.to_string(), mine);
+        let mine = self.start_wait(host_key);
         let deadline = Instant::now() + max_wait;
-        let done = |registry: &Self| {
-            let mut waiting = registry.waiting.lock().unwrap();
-            if waiting.get(host_key) == Some(&mine) {
-                waiting.remove(host_key);
-            }
-        };
         loop {
-            if self.waiting.lock().unwrap().get(host_key) != Some(&mine) {
+            if !self.still_waiting(host_key, mine) {
                 return Err("stopped waiting for the terminal login".into());
             }
             if Self::master_is_up(program, check_args) {
-                done(self);
+                self.end_wait(host_key, mine);
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                done(self);
+                self.end_wait(host_key, mine);
                 return Err(
                     "the terminal did not finish logging in. Log in there, then press ⟳ here."
                         .into(),
@@ -287,7 +370,7 @@ impl SftpRegistry {
         program: &str,
         args: &[String],
         env: &[(String, String)],
-    ) -> Result<SftpSession, String> {
+    ) -> Result<SftpSession, OpenError> {
         let mut child = crate::proc::command(program)
             .args(args)
             .envs(env.iter().map(|(k, v)| (k, v)))
@@ -328,20 +411,29 @@ impl SftpRegistry {
 
         // The handshake reads from the child, which can block indefinitely,
         // so it runs on its own thread and the child is killed if it does.
+        // Asking where home is belongs to it: a server whose home folder hangs
+        // greets normally and then never answers that.
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // The receiver is gone on timeout; the send failing is expected.
-            let _ = tx.send(SftpClient::connect(stdout, stdin));
+            let _ = tx.send(SftpClient::connect(stdout, stdin).map(|mut client| {
+                // Where the session landed IS the remote home.
+                let home = client.realpath(".").unwrap_or_else(|_| "/".to_string());
+                (client, home)
+            }));
         });
 
-        let mut client = match rx.recv_timeout(Self::HANDSHAKE_TIMEOUT) {
-            Ok(Ok(client)) => client,
+        let (client, home) = match rx.recv_timeout(Self::HANDSHAKE_TIMEOUT) {
+            Ok(Ok(ready)) => ready,
             Ok(Err(e)) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 // The reader thread needs a moment to hand over what ssh said.
                 std::thread::sleep(Duration::from_millis(150));
-                return Err(with_ssh_said(e.to_string(), &said));
+                return Err(OpenError {
+                    message: with_ssh_said(e.to_string(), &said),
+                    host_key_changed: host_key_changed(&said),
+                });
             }
             Err(_) => {
                 // Killing the child also unblocks the thread's read.
@@ -355,8 +447,6 @@ impl SftpRegistry {
                 );
             }
         };
-        // Where the session landed IS the remote home.
-        let home = client.realpath(".").unwrap_or_else(|_| "/".to_string());
         Ok(SftpSession {
             client: Mutex::new(client),
             child: Mutex::new(child),
@@ -492,7 +582,7 @@ pub fn join(base: &str, name: &str) -> String {
 
 pub type SharedSftp = Arc<SftpRegistry>;
 
-#[cfg(test)]
+#[cfg(all(test, unix))] // every stand-in for ssh here is a /bin/sh script
 mod tests {
     use super::*;
     use std::sync::Arc;
@@ -531,6 +621,166 @@ mod tests {
         let registry = SftpRegistry::default();
         let _ = registry.connect("h".into(), "/bin/sh", &counting_ssh(d.path()), &[], Duration::from_millis(2500));
         assert!(attempts(d.path()) >= 2, "a positive timeout must retry");
+    }
+
+    /// Like `counting_ssh`, but failing with these last words.
+    fn refusing_ssh(dir: &std::path::Path, said: &str) -> Vec<String> {
+        sh(&format!("echo x >> '{}'; printf '{said}' >&2; exit 255", dir.join("count").display()))
+    }
+
+    /// The pane sat on "Connecting…" for 45 s, dialling a server whose key had
+    /// changed every 1.2 s. Only the user can settle that, so it says so now.
+    #[test]
+    fn a_changed_host_key_is_reported_at_once_and_not_retried() {
+        let d = tempfile::tempdir().unwrap();
+        let registry = SftpRegistry::default();
+        let started = Instant::now();
+        let args = refusing_ssh(
+            d.path(),
+            "Offending ED25519 key in /home/me/.ssh/known_hosts:1\\r\\n\
+             Host key for [s1.example.com]:2279 has changed and you have requested strict checking.\\r\\n\
+             Host key verification failed.\\r\\n",
+        );
+        let error = registry
+            .connect("h".into(), "/bin/sh", &args, &[], Duration::from_secs(20))
+            .err()
+            .expect("refused");
+        assert_eq!(attempts(d.path()), 1, "must not dial again");
+        assert!(started.elapsed() < Duration::from_secs(5), "must not sit on Connecting…");
+        assert!(error.contains("Host key for [s1.example.com]:2279 has changed"), "{error}");
+        assert!(registry.waiting.lock().unwrap().is_empty(), "nothing is left waiting");
+    }
+
+    /// The message shown is short, and the sentence that decides is not always
+    /// in it: a jump host adds a line after it, a long name fills it up.
+    #[test]
+    fn a_changed_host_key_is_recognised_when_the_short_message_loses_it() {
+        let long = ["a", "b", "c", "d"].map(|c| c.repeat(50)).join(".");
+        for (host, after) in [
+            ("jump.example.com", "Connection closed by UNKNOWN port 65535\\r\\n"),
+            (long.as_str(), ""),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let registry = SftpRegistry::default();
+            let args = refusing_ssh(
+                d.path(),
+                &format!(
+                    "Host key for {host} has changed and you have requested strict checking.\\r\\n\
+                     Host key verification failed.\\r\\n{after}"
+                ),
+            );
+            let _ = registry.connect("h".into(), "/bin/sh", &args, &[], Duration::from_millis(2500));
+            assert_eq!(attempts(d.path()), 1, "must not dial again ({host})");
+        }
+    }
+
+    /// A stand-in "ssh" whose SFTP greeting succeeds after `delay` seconds and
+    /// which then goes on as `after` says. Writes its process id to `pid`.
+    fn greeting_ssh(dir: &std::path::Path, delay: u32, after: &str) -> Vec<String> {
+        sh(&format!(
+            "echo $$ > '{}'; sleep {delay}; head -c 9 >/dev/null; \
+             printf '\\000\\000\\000\\005\\002\\000\\000\\000\\003'; {after}",
+            dir.join("pid").display()
+        ))
+    }
+
+    fn is_alive(dir: &std::path::Path) -> bool {
+        let pid = std::fs::read_to_string(dir.join("pid")).unwrap();
+        std::process::Command::new("/bin/kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    /// The last tab closes while the login is on its way, and then the login
+    /// succeeds: it must not stay behind as an ssh that nothing can end.
+    #[test]
+    fn a_login_that_succeeds_after_the_pane_closed_is_ended() {
+        let d = tempfile::tempdir().unwrap();
+        let registry = Arc::new(SftpRegistry::default());
+        let args = greeting_ssh(d.path(), 2, "exec >&-; exec sleep 30");
+        let worker = {
+            let registry = Arc::clone(&registry);
+            std::thread::spawn(move || {
+                registry.connect("h".into(), "/bin/sh", &args, &[], Duration::from_secs(30)).err()
+            })
+        };
+        let started = Instant::now();
+        while !d.path().join("pid").exists() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        registry.prune(&[]);
+        let error = worker.join().unwrap().expect("not kept");
+        assert!(error.contains("file pane was closed"), "{error}");
+        assert!(registry.existing("h").is_none(), "no session may appear after the close");
+        assert!(!is_alive(d.path()), "its ssh must be gone");
+    }
+
+    /// The same login with the pane still open is kept — the check above must
+    /// not be passing because such a login never works at all.
+    #[test]
+    fn a_login_that_succeeds_while_the_pane_is_open_is_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let registry = SftpRegistry::default();
+        let args = greeting_ssh(d.path(), 1, "exec >&-; exec sleep 30");
+        let result = registry.connect("h".into(), "/bin/sh", &args, &[], Duration::from_secs(30));
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert!(is_alive(d.path()));
+        registry.disconnect("h");
+        assert!(!is_alive(d.path()));
+    }
+
+    /// A server whose home folder hangs greets normally and then says nothing:
+    /// the pane must not wait for it for ever.
+    #[test]
+    fn a_home_folder_that_never_answers_is_given_up_on() {
+        let d = tempfile::tempdir().unwrap();
+        let registry = SftpRegistry::default();
+        let started = Instant::now();
+        let args = greeting_ssh(d.path(), 0, "exec sleep 60");
+        let result = registry.connect("h".into(), "/bin/sh", &args, &[], Duration::ZERO);
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(20), "waited {:?}", started.elapsed());
+        assert!(!is_alive(d.path()), "its ssh must be gone");
+    }
+
+    /// A server never seen before ends on the same words, but someone may be
+    /// typing "yes" in the terminal: that one is worth another try.
+    #[test]
+    fn an_unknown_host_key_is_still_retried() {
+        let d = tempfile::tempdir().unwrap();
+        let registry = SftpRegistry::default();
+        let args = refusing_ssh(d.path(), "Host key verification failed.\\r\\n");
+        let _ = registry.connect("h".into(), "/bin/sh", &args, &[], Duration::from_millis(2500));
+        assert!(attempts(d.path()) >= 2, "must try again");
+    }
+
+    /// The terminal was refused, so its file pane closed: nothing may keep
+    /// logging in to that server behind the user's back.
+    #[test]
+    fn closing_the_file_pane_stops_the_retries() {
+        let d = tempfile::tempdir().unwrap();
+        let registry = Arc::new(SftpRegistry::default());
+        let args = counting_ssh(d.path());
+        let worker = {
+            let registry = Arc::clone(&registry);
+            std::thread::spawn(move || {
+                registry.connect("h".into(), "/bin/sh", &args, &[], Duration::from_secs(30)).err()
+            })
+        };
+        let started = Instant::now();
+        while attempts(d.path()) == 0 && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        registry.cancel_wait("h");
+        let error = worker.join().unwrap().expect("stopped");
+        assert!(error.contains("file pane was closed"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(8), "must stop soon, not at the deadline");
+        let then = attempts(d.path());
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(attempts(d.path()), then, "no more logins after that");
     }
 
     /// "failed to fill whole buffer" explained nothing; ssh's own words do.

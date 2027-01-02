@@ -49,5 +49,10 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
+# One call: waiting for a terminal's program to end (see pty.rs). Tauri already
+# brings this crate on Windows.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
 [dev-dependencies]
 tempfile = "3"

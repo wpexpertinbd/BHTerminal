@@ -355,10 +355,35 @@ pub fn build_effective_config(host: &Host) -> Result<Vec<String>, SshSafetyError
     Ok(args)
 }
 
-/// Reads `hostkeyalias` and `userknownhostsfile` out of `ssh -G` output.
-/// ssh prints the file list space-separated and unquoted, so a path with a
-/// space comes out split; the caller only uses files that exist, and says so
-/// when the key is in none of them rather than claiming success.
+/// The paths in ssh's `userknownhostsfile` line.
+///
+/// ⚠️ ssh prints the file list separated by blanks and WITHOUT quotes, and a
+/// Windows user name often has one: `C:\Users\Some One/.ssh/known_hosts`. Cut
+/// at every blank, "trust the new key" looked in `C:\Users\Some` and failed. So
+/// a piece that does not start a full path belongs to the path before it.
+fn split_file_list(value: &str) -> Vec<String> {
+    let starts_a_path = |s: &str| {
+        let b = s.as_bytes();
+        s.starts_with(['/', '~', '\\'])
+            || (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
+    };
+    let mut files: Vec<String> = Vec::new();
+    for piece in value.trim().split(' ') {
+        match files.last_mut() {
+            Some(last) if !starts_a_path(piece) && starts_a_path(last) => {
+                last.push(' ');
+                last.push_str(piece);
+            }
+            _ if piece.is_empty() => {}
+            _ => files.push(piece.to_string()),
+        }
+    }
+    files
+}
+
+/// Reads `hostkeyalias` and `userknownhostsfile` out of `ssh -G` output. The
+/// caller only uses files that exist, and says so when the key is in none of
+/// them rather than claiming success.
 pub fn parse_effective_config(out: &str) -> HostKeyConfig {
     let mut cfg = HostKeyConfig::default();
     for line in out.lines() {
@@ -371,7 +396,7 @@ pub fn parse_effective_config(out: &str) -> HostKeyConfig {
                 cfg.alias = Some(value.trim().to_string());
             }
             "userknownhostsfile" => {
-                cfg.files = value.split_whitespace().map(str::to_string).collect();
+                cfg.files = split_file_list(value);
             }
             _ => {}
         }

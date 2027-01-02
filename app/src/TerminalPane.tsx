@@ -12,6 +12,7 @@ import {
   type HostKeyChange,
   type KeyPermissionProblem,
 } from "./hostKey";
+import { screenText } from "./screenText";
 import "@xterm/xterm/css/xterm.css";
 
 interface Props {
@@ -99,24 +100,37 @@ export function TerminalPane({
     // injected into the user's session.
     term.onTitleChange((t) => onTitle(paneKey, t));
 
-    // The start of a session, kept as text: ssh's host-key refusal comes
-    // before any login, so the first few KB are all that need reading.
-    const decoder = new TextDecoder();
-    let opening = "";
+    // ssh refuses before any login, so only a session that printed a few KB in
+    // all is worth reading: a longer one got in, and then ended.
+    let received = 0;
     const channel = new Channel<PtyEvent>();
     channel.onmessage = (msg) => {
       if (msg.type === "output") {
         const bytes = decodeChunk(msg.data);
-        if (opening.length < 16384) opening += decoder.decode(bytes, { stream: true });
+        received += bytes.length;
         term.write(bytes);
       } else {
-        onExit(
-          paneKey,
-          msg.code,
-          hostId ? findHostKeyChange(opening, msg.code) : null,
-          hostId ? findKeyPermissionProblem(opening, msg.code) : null,
-          hostId ? findEarlyHangup(opening, msg.code) : false
-        );
+        const ended = () => {
+          // A full-screen program was open: that session had logged in, and
+          // what is behind it is not why it ended.
+          const readable = hostId && received <= 16384 && term.buffer.active.type === "normal";
+          const shown = readable ? screenText(term.buffer.normal) : "";
+          onExit(
+            paneKey,
+            msg.code,
+            findHostKeyChange(shown, msg.code),
+            findKeyPermissionProblem(shown, msg.code),
+            findEarlyHangup(shown, msg.code)
+          );
+        };
+        // The terminal draws in its own time: what it shows is read once
+        // everything that arrived before the end is on the screen. With a huge
+        // backlog it refuses even this, and the end must be told all the same.
+        try {
+          term.write("", ended);
+        } catch {
+          ended();
+        }
       }
     };
 

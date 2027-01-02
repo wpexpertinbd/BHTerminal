@@ -23,6 +23,14 @@ jobs:
         run: cargo test -p bhterm-core
       - name: Lint
         run: cargo clippy -p bhterm-core -- -D warnings
+      # A Windows console ends differently from a Unix pty, and up to 2.0.18
+      # nothing here noticed that the end of a session never reached the app.
+      - name: Terminal sessions (Windows console)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p app/dist && echo '<!doctype html>' > app/dist/index.html
+          cargo test -p bhterminal --lib pty::
 
   frontend:
     name: Frontend typecheck
