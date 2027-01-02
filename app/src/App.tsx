@@ -45,6 +45,8 @@ interface Pane {
   /** Set when ssh exits unexpectedly: the tab stays so it can be reconnected,
    *  rather than vanishing and taking the error message with it. */
   exited: boolean;
+  /** The terminal has logged in: only a shell reports its directory. */
+  atShell?: boolean;
   /** ssh refused because the server's key no longer matches the saved one
    *  (typically: the server was reinstalled). The banner offers to trust it. */
   hostKey?: HostKeyChange | null;
@@ -1108,7 +1110,10 @@ export default function App() {
                         // title on every prompt, which is why cwd-follow needs
                         // nothing injected into the user's session.
                         const path = parseTitlePath(title);
-                        if (path && p.hostId) setCwdByHost((m) => ({ ...m, [p.hostId!]: path }));
+                        if (path && p.hostId) {
+                          setCwdByHost((m) => ({ ...m, [p.hostId!]: path }));
+                          patchPane(key, (q) => (q.atShell ? q : { ...q, atShell: true }));
+                        }
                       }}
                     />
                   )}
@@ -1142,6 +1147,12 @@ export default function App() {
             onCollapse={() => toggleCollapsed("files")}
             key={active.hostId}
             hostId={active.hostId}
+            // A saved password is the same before and after that login.
+            attempt={
+              active.atShell && authKindOf(active.hostId) !== "password"
+                ? `${active.key} at its shell`
+                : active.key
+            }
             terminalCwd={cwdByHost[active.hostId] ?? null}
             follow={followTerminal}
             onFollowChange={setFollowTerminal}

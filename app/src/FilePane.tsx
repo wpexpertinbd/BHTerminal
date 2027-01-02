@@ -14,6 +14,9 @@ const ARCHIVE = /\.(zip|tar|tar\.gz|tgz|tar\.bz2|tbz|tbz2|tar\.xz|txz|gz)$/i;
 
 interface Props {
   hostId: string;
+  /** Names the login the file pane may make: a new one when a terminal opens,
+   *  and another once that terminal has reached its shell. */
+  attempt: string;
   /** Latest directory the terminal reported, via its window title. */
   terminalCwd: string | null;
   follow: boolean;
@@ -28,7 +31,7 @@ interface Props {
 }
 
 export function FilePane({
-  hostId, terminalCwd, follow, onFollowChange, onCollapse, authKind, sharesLogin = true,
+  hostId, attempt, terminalCwd, follow, onFollowChange, onCollapse, authKind, sharesLogin = true,
 }: Props) {
   // A password host never dials the server from here: it waits for the
   // terminal's login, which can take as long as a person takes to type.
@@ -79,12 +82,20 @@ export function FilePane({
   // `connectSeq` makes only the newest attempt count, so a stale answer from an
   // earlier attempt (or an unmounted pane) can never overwrite a newer state.
   const connectSeq = useRef(0);
-  const connect = useCallback(() => {
+  const attemptRef = useRef(attempt);
+  attemptRef.current = attempt;
+  const lastAttempt = useRef("");
+  /** `again`: the user asked for it, so the server is asked whatever it said
+   *  before. Otherwise one that turned the login down is asked only once per
+   *  `attempt` — the Rust side remembers, because this pane is built anew each
+   *  time its tab comes to the front. */
+  const connect = useCallback((again: boolean) => {
     const mine = ++connectSeq.current;
+    lastAttempt.current = attemptRef.current;
     setFailed(false);
     setStatus(connectingText);
     api
-      .sftpConnect(hostId)
+      .sftpConnect(hostId, attemptRef.current, again)
       .then((l) => {
         if (connectSeq.current !== mine) return;
         setListing(l);
@@ -98,7 +109,7 @@ export function FilePane({
   }, [hostId, connectingText]);
 
   useEffect(() => {
-    connect();
+    connect(false);
     return () => {
       connectSeq.current++;
       // Don't leave a thread waiting on a login nobody is watching for.
@@ -108,6 +119,14 @@ export function FilePane({
     // prop change and must not restart a login that is already in progress.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hostId]);
+
+  // Windows: a refused login is not repeated on its own. The terminal reaching
+  // its shell is the one thing that can have changed the answer (the key is in
+  // the agent now, the host key was accepted), and is an attempt of its own.
+  useEffect(() => {
+    if (sharesLogin || !failed || attempt === lastAttempt.current) return;
+    connect(false);
+  }, [sharesLogin, failed, attempt, connect]);
 
   // Follow the terminal. "~" is expanded against the directory the SFTP
   // session logged into, because only the remote knows its own home.
@@ -351,7 +370,7 @@ export function FilePane({
         <button disabled={!listing || listing.path === "/"} onClick={() => listing && load(remoteParent(listing.path))} title="Up">↑</button>
         <button
           disabled={!listing && !failed}
-          onClick={() => (listing ? load(listing.path) : connect())}
+          onClick={() => (listing ? load(listing.path) : connect(true))}
           title={listing ? "Refresh" : "Try again"}
         >
           ↻
@@ -372,7 +391,7 @@ export function FilePane({
             {status}
             {failed && !listing && (
               <div>
-                <button className="retry" onClick={connect}>
+                <button className="retry" onClick={() => connect(true)}>
                   Try again
                 </button>
               </div>

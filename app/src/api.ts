@@ -1,4 +1,5 @@
 import { invoke, Channel } from "@tauri-apps/api/core";
+import { inOrder } from "./inOrder";
 
 export type AuthMethod =
   | { password: Record<string, never> }
@@ -156,6 +157,10 @@ export interface Listing {
   entries: SftpEntry[];
 }
 
+const input = inOrder((paneId, text) =>
+  invoke<void>("write_terminal", { paneId, data: encodeChunk(text) })
+);
+
 export const api = {
   loadWorkspace: () => invoke<Workspace>("load_workspace"),
 
@@ -174,15 +179,18 @@ export const api = {
   openLocalShell: (cols: number, rows: number, onEvent: Channel<PtyEvent>) =>
     invoke<string>("open_local_shell", { cols, rows, onEvent }),
 
-  write: (paneId: string, text: string) =>
-    invoke<void>("write_terminal", { paneId, data: encodeChunk(text) }),
+  write: input.send,
 
   resize: (paneId: string, cols: number, rows: number) =>
     invoke<void>("resize_terminal", { paneId, cols, rows }),
 
-  close: (paneId: string) => invoke<void>("close_terminal", { paneId }),
+  close: (paneId: string) => {
+    input.forget(paneId);
+    return invoke<void>("close_terminal", { paneId });
+  },
 
-  sftpConnect: (hostId: string) => invoke<Listing>("sftp_connect", { hostId }),
+  sftpConnect: (hostId: string, attempt: string, again: boolean) =>
+    invoke<Listing>("sftp_connect", { hostId, attempt, again }),
   sftpList: (hostId: string, path: string) => invoke<Listing>("sftp_list", { hostId, path }),
   sftpMkdir: (hostId: string, path: string, name: string) =>
     invoke<void>("sftp_mkdir", { hostId, path, name }),

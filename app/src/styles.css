@@ -246,7 +246,7 @@ body {
   direction: rtl; text-align: left; border-bottom: 1px solid var(--line);
 }
 .files-list { flex: 1; overflow: auto; }
-.files-status { padding: 10px; color: var(--muted); }
+.files-status { padding: 10px; color: var(--muted); white-space: pre-line; }
 .frow { display: flex; align-items: center; gap: 6px; padding: 3px 8px; cursor: default; }
 .frow:hover { background: var(--hover); }
 .frow.selected { background: var(--accent); color: #fff; }

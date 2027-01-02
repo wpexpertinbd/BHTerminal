@@ -670,6 +670,8 @@ async fn sftp_connect(
     sftp: tauri::State<'_, SharedSftp>,
     vault: tauri::State<'_, SharedVault>,
     host_id: String,
+    attempt: String,
+    again: bool,
 ) -> Result<Listing, String> {
     let id: Uuid = host_id.parse().map_err(|_| "bad host id".to_string())?;
     let store = SessionStore::load(&paths::sessions_file().map_err(|e| e.to_string())?)
@@ -710,11 +712,18 @@ async fn sftp_connect(
         match (&check, own_login) {
             // Windows, password: one attempt.
             (None, Some((login_args, env))) => {
+                sftp.take_turn(&key, &attempt, again)?;
                 sftp.connect(key.clone(), program, &login_args, &env, Duration::ZERO)?;
             }
-            // Windows, key or agent: no password to prompt for, retrying is cheap.
+            // Windows, key or agent: its own login with the key. Retried while
+            // the server is not reachable or its host key not accepted yet,
+            // never once the key was refused.
             (None, None) => {
-                sftp.connect(key.clone(), program, &args, &[], Duration::from_secs(45))?;
+                sftp.take_turn(&key, &attempt, again)
+                    .and_then(|()| {
+                        sftp.connect(key.clone(), program, &args, &[], Duration::from_secs(45))
+                    })
+                    .map_err(explain_refused_key)?;
             }
             // Shared connection, password host: wait for the terminal's login,
             // then ONE attempt over it. Not a retry loop: if the shared
@@ -726,12 +735,15 @@ async fn sftp_connect(
             }
             // Shared connection, key or agent: try directly, else wait.
             (Some(check), _) => {
-                if let Err(first) = sftp.connect(key.clone(), program, &args, &[], Duration::ZERO) {
+                let direct = sftp
+                    .take_turn(&key, &attempt, again)
+                    .and_then(|()| sftp.connect(key.clone(), program, &args, &[], Duration::ZERO));
+                if let Err(first) = direct {
                     // A network problem will not fix itself while we wait for a
                     // terminal login: say so now, with ssh's own words, instead
                     // of showing "Connecting…" for 15 minutes.
-                    if is_unreachable(&first) {
-                        return Err(first);
+                    if is_unreachable(&first.message) {
+                        return Err(first.message);
                     }
                     sftp.wait_for_master(&key, program, check, MASTER_WAIT)?;
                     sftp.connect(key.clone(), program, &args, &[], Duration::from_secs(20))?;
@@ -742,6 +754,19 @@ async fn sftp_connect(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// On Windows the file pane cannot ask for anything, so a refused key needs a
+/// word about why the terminal gets in and the file pane does not.
+fn explain_refused_key(error: sftp_session::ConnectError) -> String {
+    if error.why != sftp_session::Why::Refused {
+        return error.message;
+    }
+    let said = error.message;
+    format!(
+        "{said}\nOn Windows the file pane signs in on its own, with the key only. If the key has \
+         a passphrase, add the key to the Windows ssh-agent (ssh-add), then press Try again."
+    )
 }
 
 /// Whether an ssh error means the server cannot be reached or trusted at all —
